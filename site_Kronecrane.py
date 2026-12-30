@@ -1,5 +1,7 @@
+import hashlib
 import os
 import re
+import shutil
 import subprocess
 import time
 import unicodedata
@@ -7,9 +9,14 @@ from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
+try:
+    from PIL import Image, ImageOps
+    PILLOW_DISPONIVEL = True
+except ImportError:
+    PILLOW_DISPONIVEL = False
+
 
 BASE_DIR = Path(__file__).resolve().parent
-CACHE_VERSION = str(int(time.time()))
 
 # =====================================================================
 # CONFIGURAÇÃO DO PROJETO (EDITE AQUI PARA ADICIONAR UNIDADES OU BOTÕES)
@@ -23,6 +30,14 @@ FUNDO_HOME = "assets/img/fundo_hidreletrica.jpg"
 # Se True, renomeia arquivos/subpastas de mídia com acentos/espaços estranhos
 # para nomes seguros (slug) automaticamente antes de gerar os HTMLs.
 RENOMEAR_ARQUIVOS_AUTOMATICAMENTE = True
+
+# Se True, redimensiona/comprime fotos JPG/JPEG grandes automaticamente para uso web
+# (mantendo cópia original em _backup_originais/, que fica fora do Git).
+OTIMIZAR_FOTOS_AUTOMATICAMENTE = True
+PASTA_BACKUP_ORIGINAIS = BASE_DIR / "_backup_originais"
+LARGURA_MAX_FOTO = 1600
+QUALIDADE_JPEG = 80
+TAMANHO_MIN_OTIMIZACAO_KB = 400
 
 UNIDADES = [
     {
@@ -170,6 +185,74 @@ def sanitizar_arquivos_na_pasta(pasta: Path, alertas: list[str]) -> None:
 # =====================================================================
 # VALIDAÇÃO DE ARQUIVOS E CODIFICAÇÃO DE URL
 # =====================================================================
+
+def otimizar_foto(caminho: Path, alertas: list[str]) -> tuple[int, int]:
+    """
+    Redimensiona e recomprime fotos JPG/JPEG grandes para carregamento e envio rápidos.
+    Mantém backup do original em `_backup_originais/` na primeira otimização.
+    Retorna (bytes_antes, bytes_depois).
+    """
+    if not OTIMIZAR_FOTOS_AUTOMATICAMENTE or not PILLOW_DISPONIVEL:
+        return (0, 0)
+    if caminho.suffix.lower() not in (".jpg", ".jpeg"):
+        return (0, 0)
+
+    try:
+        tamanho_antes = caminho.stat().st_size
+        with Image.open(caminho) as img:
+            largura, altura = img.size
+            if (
+                tamanho_antes <= TAMANHO_MIN_OTIMIZACAO_KB * 1024
+                and max(largura, altura) <= LARGURA_MAX_FOTO
+            ):
+                return (tamanho_antes, tamanho_antes)
+
+            img_corrigida = ImageOps.exif_transpose(img)
+            if img_corrigida.mode not in ("RGB", "L"):
+                img_corrigida = img_corrigida.convert("RGB")
+            if max(img_corrigida.size) > LARGURA_MAX_FOTO:
+                img_corrigida.thumbnail((LARGURA_MAX_FOTO, LARGURA_MAX_FOTO), Image.Resampling.LANCZOS)
+
+            temp_path = caminho.with_name(f".opt_tmp_{caminho.name}")
+            img_corrigida.save(
+                temp_path,
+                format="JPEG",
+                quality=QUALIDADE_JPEG,
+                optimize=True,
+                progressive=True,
+            )
+
+        tamanho_depois = temp_path.stat().st_size
+        if tamanho_depois < tamanho_antes:
+            relativo = caminho.relative_to(BASE_DIR)
+            destino_backup = PASTA_BACKUP_ORIGINAIS / relativo
+            if not destino_backup.exists():
+                destino_backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(caminho, destino_backup)
+            temp_path.replace(caminho)
+            return (tamanho_antes, tamanho_depois)
+
+        temp_path.unlink(missing_ok=True)
+        return (tamanho_antes, tamanho_antes)
+    except Exception as exc:
+        alertas.append(f"[AVISO OTIMIZACAO] Falha ao otimizar '{caminho.name}': {exc}")
+        return (0, 0)
+
+
+def escrever_se_mudou(caminho: Path, conteudo: str, encoding: str = "utf-8") -> bool:
+    """
+    Grava o arquivo apenas quando o conteúdo mudou, evitando diffs e commits desnecessários.
+    """
+    if caminho.exists():
+        try:
+            atual = caminho.read_text(encoding=encoding)
+            if atual == conteudo:
+                return False
+        except OSError:
+            pass
+    caminho.write_text(conteudo, encoding=encoding)
+    return True
+
 
 def url_path(caminho: str) -> str:
     """
@@ -572,6 +655,9 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 """
 
+CACHE_VERSION = hashlib.sha256((CSS_CONTENT + JS_CONTENT).encode("utf-8")).hexdigest()[:10]
+
+
 # =====================================================================
 # FUNÇÕES GERADORAS DE HTML
 # =====================================================================
@@ -618,6 +704,7 @@ def listar_arquivos(pasta: Path, extensoes: tuple[str, ...], alertas: list[str])
         return []
 
     sanitizar_arquivos_na_pasta(pasta, alertas)
+    otimizar_nesta_pasta = any(ext in (".jpg", ".jpeg") for ext in extensoes)
 
     arquivos_validos = []
     for item in sorted(pasta.iterdir(), key=lambda p: p.name.lower()):
@@ -627,6 +714,15 @@ def listar_arquivos(pasta: Path, extensoes: tuple[str, ...], alertas: list[str])
             continue
         if ".pdf" in extensoes and item.name.casefold() in DOCUMENTOS_OCULTOS:
             continue
+        if otimizar_nesta_pasta and item.suffix.lower() in (".jpg", ".jpeg"):
+            antes, depois = otimizar_foto(item, alertas)
+            if antes > depois > 0:
+                economia_mb = (antes - depois) / (1024 * 1024)
+                alertas.append(
+                    f"[OTIMIZADA] '{item.relative_to(BASE_DIR)}': "
+                    f"{antes / (1024 * 1024):.2f} MB -> {depois / (1024 * 1024):.2f} MB "
+                    f"(-{economia_mb:.2f} MB)"
+                )
         if validar_arquivo_existe(item, alertas):
             arquivos_validos.append(item.name)
     return arquivos_validos
@@ -773,14 +869,14 @@ def construir_site() -> list[str]:
     pasta_unidades.mkdir(parents=True, exist_ok=True)
 
     # Garante que o GitHub Pages não processe com Jekyll
-    (BASE_DIR / ".nojekyll").write_text("", encoding="utf-8")
+    escrever_se_mudou(BASE_DIR / ".nojekyll", "", encoding="utf-8")
 
     # Valida imagens principais
     for img_rel in (LOGO_ESQUERDA, LOGO_DIREITA, FUNDO_HOME):
         validar_arquivo_existe(BASE_DIR / img_rel, alertas)
 
-    (pasta_assets / "css" / "style.css").write_text(CSS_CONTENT.strip(), encoding="utf-8")
-    (pasta_assets / "js" / "gallery.js").write_text(JS_CONTENT.strip(), encoding="utf-8")
+    escrever_se_mudou(pasta_assets / "css" / "style.css", CSS_CONTENT.strip(), encoding="utf-8")
+    escrever_se_mudou(pasta_assets / "js" / "gallery.js", JS_CONTENT.strip(), encoding="utf-8")
 
     # index.html
     botoes_unidades_html = ""
@@ -803,7 +899,8 @@ def construir_site() -> list[str]:
     </div>
     """
 
-    (BASE_DIR / "index.html").write_text(
+    escrever_se_mudou(
+        BASE_DIR / "index.html",
         template_base("Início", FUNDO_HOME, conteudo_home, nivel_pasta=""),
         encoding="utf-8",
     )
@@ -867,7 +964,8 @@ def construir_site() -> list[str]:
         </div>
         """
 
-        (pasta_unidades / f"{uid}.html").write_text(
+        escrever_se_mudou(
+            pasta_unidades / f"{uid}.html",
             template_base(u["nome"], caminho_fundo_unidade, conteudo_unidade, nivel_pasta="../"),
             encoding="utf-8",
         )
@@ -896,7 +994,8 @@ def construir_site() -> list[str]:
                 </div>
                 """
 
-                (pasta_unidades / f"{uid}_{cat['id']}.html").write_text(
+                escrever_se_mudou(
+                    pasta_unidades / f"{uid}_{cat['id']}.html",
                     template_base(
                         f"Dimensional - {u['nome']}",
                         caminho_fundo_unidade,
@@ -936,7 +1035,8 @@ def construir_site() -> list[str]:
                     {bloco_galeria}
                     """
 
-                    (pasta_unidades / f"{uid}_{cat['id']}_{parte['id']}.html").write_text(
+                    escrever_se_mudou(
+                        pasta_unidades / f"{uid}_{cat['id']}_{parte['id']}.html",
                         template_base(
                             f"{parte['titulo']} - {u['nome']}",
                             caminho_fundo_unidade,
@@ -976,7 +1076,8 @@ def construir_site() -> list[str]:
             {bloco_galeria}
             """
 
-            (pasta_unidades / f"{uid}_{cat['id']}.html").write_text(
+            escrever_se_mudou(
+                pasta_unidades / f"{uid}_{cat['id']}.html",
                 template_base(
                     f"{cat['titulo']} - {u['nome']}",
                     caminho_fundo_unidade,
@@ -1008,7 +1109,8 @@ def construir_site() -> list[str]:
         </div>
         """
 
-        (pasta_unidades / f"{uid}_laudos.html").write_text(
+        escrever_se_mudou(
+            pasta_unidades / f"{uid}_laudos.html",
             template_base(f"Laudos - {u['nome']}", caminho_fundo_unidade, conteudo_laudos, nivel_pasta="../"),
             encoding="utf-8",
         )
@@ -1039,7 +1141,8 @@ def construir_site() -> list[str]:
                 </div>
                 """
 
-                (pasta_unidades / f"{uid}_laudos-end.html").write_text(
+                escrever_se_mudou(
+                    pasta_unidades / f"{uid}_laudos-end.html",
                     template_base(
                         f"Laudos - END - {u['nome']}",
                         caminho_fundo_unidade,
@@ -1077,7 +1180,8 @@ def construir_site() -> list[str]:
                     {bloco_end}
                     """
 
-                    (pasta_unidades / f"{uid}_{subpasta_end['id']}.html").write_text(
+                    escrever_se_mudou(
+                        pasta_unidades / f"{uid}_{subpasta_end['id']}.html",
                         template_base(
                             f"{subpasta_end['titulo']} - {u['nome']}",
                             caminho_fundo_unidade,
@@ -1109,7 +1213,8 @@ def construir_site() -> list[str]:
             {bloco_laudos}
             """
 
-            (pasta_unidades / f"{uid}_{categoria_laudo['id']}.html").write_text(
+            escrever_se_mudou(
+                pasta_unidades / f"{uid}_{categoria_laudo['id']}.html",
                 template_base(
                     f"{categoria_laudo['titulo']} - {u['nome']}",
                     caminho_fundo_unidade,
@@ -1131,19 +1236,45 @@ def construir_site() -> list[str]:
 # INTEGRAÇÃO COM GIT / GITHUB
 # =====================================================================
 
-def rodar_git(args: list[str], mascarar: str | None = None) -> subprocess.CompletedProcess:
+def rodar_git(
+    args: list[str],
+    mascarar: str | None = None,
+    stream: bool = False,
+) -> subprocess.CompletedProcess:
     resultado = subprocess.run(
         ["git", *args],
         cwd=BASE_DIR,
-        capture_output=True,
+        capture_output=not stream,
         text=True,
     )
     if resultado.returncode != 0:
-        err = (resultado.stderr or resultado.stdout or "").strip()
-        if mascarar:
+        err = "" if stream else (resultado.stderr or resultado.stdout or "").strip()
+        if mascarar and err:
             err = err.replace(mascarar, "***")
-        raise RuntimeError(f"Falha no comando 'git {' '.join(args)}': {err}")
+        detalhe = f": {err}" if err else ""
+        raise RuntimeError(f"Falha no comando 'git {' '.join(args)}'{detalhe}")
     return resultado
+
+
+def configurar_git_rapido() -> None:
+    """
+    Evita que o Git desperdice CPU tentando recomprimir arquivos já comprimidos
+    (.jpg, .pdf) e melhora a estabilidade do envio HTTP.
+    """
+    configs = {
+        "core.compression": "0",
+        "core.looseCompression": "0",
+        "pack.compression": "0",
+        "core.bigFileThreshold": "5m",
+        "http.postBuffer": "157286400",
+    }
+    for chave, valor in configs.items():
+        subprocess.run(
+            ["git", "config", chave, valor],
+            cwd=BASE_DIR,
+            capture_output=True,
+            text=True,
+        )
 
 
 def montar_url_autenticada(repo_url: str, usuario: str, token: str) -> str:
@@ -1165,9 +1296,18 @@ def salvar_no_github() -> None:
         return
 
     print("\n--- SINCRONIZANDO COM O GITHUB ---")
+    index_lock = BASE_DIR / ".git" / "index.lock"
+    if index_lock.exists():
+        raise RuntimeError(
+            "Arquivo '.git/index.lock' encontrado (outro comando Git pode estar em execução). "
+            "Aguarde terminar ou remova o lock antes de tentar novamente."
+        )
+
     if not (BASE_DIR / ".git").exists():
         rodar_git(["init"])
         rodar_git(["branch", "-M", GITHUB_BRANCH])
+
+    configurar_git_rapido()
 
     # Garante identidade local se ainda não estiver definida
     nome_cfg = subprocess.run(
@@ -1192,7 +1332,10 @@ def salvar_no_github() -> None:
         else:
             rodar_git(["remote", "add", "origin", url_remote], mascarar=GITHUB_TOKEN)
 
-    rodar_git(["add", "-A"])
+    t0 = time.time()
+    print("[1/3] Adicionando arquivos modificados (vídeos e TIJUA/ ignorados pelo .gitignore)...")
+    rodar_git(["add", "-A"], stream=True)
+    print(f"      Concluído em {time.time() - t0:.1f}s.")
 
     status = subprocess.run(
         ["git", "status", "--porcelain"], cwd=BASE_DIR, capture_output=True, text=True
@@ -1202,12 +1345,18 @@ def salvar_no_github() -> None:
         print("Nenhuma alteração nova para enviar ao GitHub.")
         return
 
+    qtd_linhas = len(status.splitlines())
+    t1 = time.time()
+    print(f"[2/3] Criando commit com {qtd_linhas} item(ns)...")
     mensagem_commit = f"Atualiza site e arquivos de manutencao ({time.strftime('%Y-%m-%d %H:%M:%S')})"
     rodar_git(["commit", "-m", mensagem_commit])
+    print(f"      Concluído em {time.time() - t1:.1f}s.")
 
     try:
-        rodar_git(["push", "-u", "origin", GITHUB_BRANCH], mascarar=GITHUB_TOKEN)
-        print(f"Enviado com sucesso para o GitHub na branch '{GITHUB_BRANCH}'!")
+        t2 = time.time()
+        print(f"[3/3] Enviando para o GitHub (branch '{GITHUB_BRANCH}')...")
+        rodar_git(["push", "--progress", "-u", "origin", GITHUB_BRANCH], mascarar=GITHUB_TOKEN, stream=True)
+        print(f"Enviado com sucesso em {time.time() - t2:.1f}s!")
     finally:
         # Remove token da URL remota salva no .git/config após o push, mantendo apenas a URL limpa
         if GITHUB_REPO_URL and GITHUB_TOKEN:

@@ -1,4 +1,26 @@
-﻿~$*.xlsx
+~$*.xlsx
 *.tmp
 __pycache__/
 Cópia de Controle_Rolamentos_Retentores.xlsx
+Thumbs.db
+thumbs.db
+
+# Pastas brutas / backups (não enviadas para o site)
+TIJUA/
+_backup_originais/
+
+# Vídeos não vão para o site (apenas fotos e PDFs)
+*.mp4
+*.MP4
+*.mov
+*.MOV
+*.avi
+*.AVI
+*.mkv
+*.MKV
+*.wmv
+*.WMV
+*.webm
+*.WEBM
+*.m4v
+*.M4V
