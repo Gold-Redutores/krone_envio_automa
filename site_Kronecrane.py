@@ -161,6 +161,8 @@ def sanitizar_arquivos_na_pasta(pasta: Path, alertas: list[str]) -> None:
     for item in sorted(pasta.iterdir(), key=lambda p: p.name.lower()):
         if not item.is_file():
             continue
+        if item.name.casefold() in ("thumbs.db", "desktop.ini"):
+            continue
         novo_nome = sanitizar_nome_arquivo(item.name)
         if item.name == novo_nome:
             continue
@@ -223,7 +225,7 @@ def otimizar_foto(caminho: Path, alertas: list[str]) -> tuple[int, int]:
             )
 
         tamanho_depois = temp_path.stat().st_size
-        if tamanho_depois < tamanho_antes:
+        if tamanho_depois < tamanho_antes * 0.95 and (tamanho_antes - tamanho_depois) >= 20 * 1024:
             relativo = caminho.relative_to(BASE_DIR)
             destino_backup = PASTA_BACKUP_ORIGINAIS / relativo
             if not destino_backup.exists():
@@ -1333,30 +1335,30 @@ def salvar_no_github() -> None:
             rodar_git(["remote", "add", "origin", url_remote], mascarar=GITHUB_TOKEN)
 
     t0 = time.time()
-    print("[1/3] Adicionando arquivos modificados (vídeos e TIJUA/ ignorados pelo .gitignore)...")
+    print("[1/3] Adicionando arquivos modificados (vídeos e TIJUA/ ignorados pelo .gitignore)...", flush=True)
     rodar_git(["add", "-A"], stream=True)
-    print(f"      Concluído em {time.time() - t0:.1f}s.")
+    print(f"      Concluído em {time.time() - t0:.1f}s.", flush=True)
 
     status = subprocess.run(
         ["git", "status", "--porcelain"], cwd=BASE_DIR, capture_output=True, text=True
     ).stdout.strip()
 
     if not status:
-        print("Nenhuma alteração nova para enviar ao GitHub.")
+        print("Nenhuma alteração nova para enviar ao GitHub.", flush=True)
         return
 
     qtd_linhas = len(status.splitlines())
     t1 = time.time()
-    print(f"[2/3] Criando commit com {qtd_linhas} item(ns)...")
+    print(f"[2/3] Criando commit com {qtd_linhas} item(ns)...", flush=True)
     mensagem_commit = f"Atualiza site e arquivos de manutencao ({time.strftime('%Y-%m-%d %H:%M:%S')})"
     rodar_git(["commit", "-m", mensagem_commit])
-    print(f"      Concluído em {time.time() - t1:.1f}s.")
+    print(f"      Concluído em {time.time() - t1:.1f}s.", flush=True)
 
     try:
         t2 = time.time()
-        print(f"[3/3] Enviando para o GitHub (branch '{GITHUB_BRANCH}')...")
+        print(f"[3/3] Enviando para o GitHub (branch '{GITHUB_BRANCH}')...", flush=True)
         rodar_git(["push", "--progress", "-u", "origin", GITHUB_BRANCH], mascarar=GITHUB_TOKEN, stream=True)
-        print(f"Enviado com sucesso em {time.time() - t2:.1f}s!")
+        print(f"Enviado com sucesso em {time.time() - t2:.1f}s!", flush=True)
     finally:
         # Remove token da URL remota salva no .git/config após o push, mantendo apenas a URL limpa
         if GITHUB_REPO_URL and GITHUB_TOKEN:
